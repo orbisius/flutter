@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "flutter/fml/logging.h"
+#import "flutter/shell/platform/darwin/common/InternalFlutterSwiftCommon/InternalFlutterSwiftCommon.h"
 #import "flutter/shell/platform/darwin/macos/InternalFlutterSwift/InternalFlutterSwift.h"
 
 @class _FlutterDisplayLinkView;
@@ -34,7 +35,8 @@ class DisplayLinkManager {
   }
 
   void UnregisterDisplayLink(_FlutterDisplayLink* display_link);
-  void RegisterDisplayLink(_FlutterDisplayLink* display_link, CGDirectDisplayID display_id);
+  // Returns false when no CVDisplayLink can be created for the display.
+  bool RegisterDisplayLink(_FlutterDisplayLink* display_link, CGDirectDisplayID display_id);
   void PausedDidChange(_FlutterDisplayLink* display_link);
   CFTimeInterval GetNominalOutputPeriod(CGDirectDisplayID display_id);
 
@@ -88,21 +90,31 @@ void DisplayLinkManager::UnregisterDisplayLink(_FlutterDisplayLink* display_link
   }
 }
 
-void DisplayLinkManager::RegisterDisplayLink(_FlutterDisplayLink* display_link,
+bool DisplayLinkManager::RegisterDisplayLink(_FlutterDisplayLink* display_link,
                                              CGDirectDisplayID display_id) {
   FML_DCHECK(NSThread.isMainThread);
   for (ScreenEntry& entry : entries_) {
     if (entry.display_id == display_id) {
       entry.clients.push_back(display_link);
       RunOrStopDisplayLink(entry.display_link, entry.ShouldBeRunning());
-      return;
+      return true;
     }
   }
 
   ScreenEntry entry;
   entry.display_id = display_id;
   entry.clients.push_back(display_link);
-  CVDisplayLinkCreateWithCGDisplay(display_id, &entry.display_link);
+  CVReturn result = CVDisplayLinkCreateWithCGDisplay(display_id, &entry.display_link);
+  if (result != kCVReturnSuccess) {
+    // No entry is kept for a display without a display link: the CVDisplayLink
+    // calls in this class take a non-null link, and a display with no entry has
+    // a nominal output period of 0. Registering again retries.
+    [FlutterLogger
+        logWarning:[NSString stringWithFormat:@"Failed to create a CVDisplayLink for display %u "
+                                              @"(CVReturn %d)",
+                                              display_id, result]];
+    return false;
+  }
 
   CVDisplayLinkSetOutputHandler(
       entry.display_link,
@@ -115,6 +127,7 @@ void DisplayLinkManager::RegisterDisplayLink(_FlutterDisplayLink* display_link,
   // This is a new display link so it is safe to start it with mutex held.
   RunOrStopDisplayLink(entry.display_link, entry.ShouldBeRunning());
   entries_.push_back(entry);
+  return true;
 }
 
 void DisplayLinkManager::PausedDidChange(_FlutterDisplayLink* display_link) {
@@ -130,8 +143,15 @@ void DisplayLinkManager::PausedDidChange(_FlutterDisplayLink* display_link) {
 CFTimeInterval DisplayLinkManager::GetNominalOutputPeriod(CGDirectDisplayID display_id) {
   for (ScreenEntry& entry : entries_) {
     if (entry.display_id == display_id) {
-      CVTime latency = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(entry.display_link);
-      return (CFTimeInterval)latency.timeValue / (CFTimeInterval)latency.timeScale;
+      CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(entry.display_link);
+      // The period may be indefinite. It is then reported as 0, like a display
+      // with no entry, instead of the NaN that dividing 0 by 0 gives.
+      if ((period.flags & kCVTimeIsIndefinite) != 0 || period.timeValue <= 0 ||
+          period.timeScale <= 0) {
+        return 0;
+      }
+      return static_cast<CFTimeInterval>(period.timeValue) /
+             static_cast<CFTimeInterval>(period.timeScale);
     }
   }
   return 0;
@@ -232,7 +252,14 @@ static NSString* const kFlutterDisplayLinkViewDidMoveToWindow =
   displayId = _display_id;
 
   if (displayId.has_value()) {
-    DisplayLinkManager::Instance().RegisterDisplayLink(self, *displayId);
+    bool hasDisplayLink = DisplayLinkManager::Instance().RegisterDisplayLink(self, *displayId);
+    if (!hasDisplayLink && !_paused) {
+      // A display without a CVDisplayLink never calls back, so a delegate waiting
+      // for the next callback would wait until the window moves to another
+      // display. Call back once now.
+      CFTimeInterval now = CACurrentMediaTime();
+      [self didFireWithTimestamp:now targetTimestamp:now];
+    }
   }
 }
 
