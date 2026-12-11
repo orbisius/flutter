@@ -34,7 +34,7 @@
 
 /// Returns the nominal refresh period of the display to which the view
 /// currently belongs (in seconds). If view does not belong to any display,
-/// returns 0.
+/// or its display has no CVDisplayLink, returns 0.
 @property(readonly) CFTimeInterval nominalOutputRefreshPeriod;
 
 /// Invalidates the display link.
