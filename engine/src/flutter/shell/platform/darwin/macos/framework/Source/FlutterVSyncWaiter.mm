@@ -38,6 +38,11 @@
 // 1ms before vsync should be late enough for all events to be processed.
 static const CFTimeInterval kTimerLatencyCompensation = 0.001;
 
+// The vsync interval synthesized while the display link reports no refresh
+// period. 60 Hz keeps animations smooth without rendering faster than most
+// displays refresh.
+static const CFTimeInterval kFallbackRefreshPeriod = 1.0 / 60.0;
+
 @implementation FlutterVSyncWaiter {
   std::optional<std::uintptr_t> _pendingBaton;
   FlutterDisplayLink* _displayLink;
@@ -132,6 +137,9 @@ static const CFTimeInterval kTimerLatencyCompensation = 0.001;
     // Timer delay is calculated as the time to the next frame start.
     CFTimeInterval delay = 0;
 
+    // Length of the vsync interval.
+    CFTimeInterval interval = tick_interval;
+
     if (tick_interval != 0 && _lastTargetTimestamp != 0) {
       CFTimeInterval phase = fmod(_lastTargetTimestamp, tick_interval);
       CFTimeInterval now = start;
@@ -140,11 +148,20 @@ static const CFTimeInterval kTimerLatencyCompensation = 0.001;
         start += tick_interval;
       }
       delay = std::max(start - now - kTimerLatencyCompensation, 0.0);
+    } else if (tick_interval == 0) {
+      // Every request takes this branch while there is no refresh period, so
+      // each interval starts no earlier than the target of the one before.
+      // Otherwise an animation renders frames back to back.
+      interval = kFallbackRefreshPeriod;
+      CFTimeInterval now = start;
+      start = std::max(now, _lastTargetTimestamp);
+      delay = std::max(start - now - kTimerLatencyCompensation, 0.0);
+      _lastTargetTimestamp = start + interval;
     }
 
     [FlutterRunLoop.mainRunLoop performAfterDelay:delay
                                             block:^{
-                                              CFTimeInterval targetTime = start + tick_interval;
+                                              CFTimeInterval targetTime = start + interval;
                                               TRACE_VSYNC("SynthesizedInitialVSync", baton);
                                               _block(start, targetTime, baton);
                                             }];
