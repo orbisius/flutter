@@ -210,3 +210,45 @@ TEST_F(FlutterVSyncWaiterTest, VSyncWorks) {
 
   [waiter invalidate];
 }
+
+TEST_F(FlutterVSyncWaiterTest, SynthesizedVSyncIsPacedWithoutRefreshPeriod) {
+  // A display link that reports no refresh period gets every vsync synthesized
+  // by a timer, as for a view whose display has no CVDisplayLink.
+  TestDisplayLink* displayLink = [[TestDisplayLink alloc] init];
+  const uintptr_t kWarmUpBaton = 0xFFFFFFFF;
+  const CFTimeInterval kExpectedInterval = 1.0 / 60.0;
+
+  struct Entry {
+    CFTimeInterval timestamp;
+    CFTimeInterval targetTimestamp;
+  };
+  __block std::vector<Entry> entries;
+
+  FlutterVSyncWaiter* waiter = [[FlutterVSyncWaiter alloc]
+      initWithDisplayLink:displayLink
+                    block:^(CFTimeInterval timestamp, CFTimeInterval targetTimestamp,
+                            uintptr_t baton) {
+                      if (baton == kWarmUpBaton) {
+                        return;
+                      }
+                      entries.push_back({timestamp, targetTimestamp});
+                      EXPECT_TRUE(CACurrentMediaTime() >= timestamp - kTimerLatencyCompensation);
+                      CFRunLoopStop(CFRunLoopGetCurrent());
+                    }];
+
+  [waiter waitForVSync:kWarmUpBaton];
+  for (uintptr_t baton = 1; baton <= 3; baton++) {
+    [waiter waitForVSync:baton];
+    CFRunLoopRun();
+  }
+
+  ASSERT_EQ(entries.size(), size_t(3));
+  for (size_t i = 0; i < entries.size(); i++) {
+    EXPECT_DOUBLE_EQ(entries[i].targetTimestamp, entries[i].timestamp + kExpectedInterval);
+    if (i > 0) {
+      EXPECT_GE(entries[i].timestamp, entries[i - 1].targetTimestamp);
+    }
+  }
+
+  [waiter invalidate];
+}
